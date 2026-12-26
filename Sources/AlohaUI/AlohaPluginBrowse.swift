@@ -179,16 +179,30 @@ extension AlohaScriptPlatform {
             || has("coda.home@1", "getSceneFeed")
     }
     func roamSongs() async throws -> [AlohaPluginSong] {
+        var primary: [AlohaPluginSong] = []
         if descriptor.continuousMix == "scenes" || has("coda.home@1", "getSceneFeed") {
-            if let songs = try? await sceneSongs(), !songs.isEmpty { return songs }
+            primary = (try? await sceneSongs()) ?? []
         }
-        if has("recommendations@1", "getPersonalFm") {
-            let songs = try await personalFm()
-            if !songs.isEmpty { return songs }
+        if primary.isEmpty, has("recommendations@1", "getPersonalFm") {
+            primary = (try? await personalFm()) ?? []
         }
-        let songs = try await recommendedSongs()
-        if !songs.isEmpty { return songs }
-        return try await dailySongs()
+        if primary.count >= 8 { return primary }
+        // Custom6: some platforms' roaming returns one/few songs
+        // in a fixed order (Migu: same song every tap). Top the
+        // pool up from recommended/daily so shuffle + recent
+        // avoidance (AlohaRoamQueue.prepare) has something to
+        // rotate; quality/stream path untouched.
+        var pool = primary
+        var seen = Set(pool.map(\.id))
+        for extra in [(try? await recommendedSongs()) ?? [],
+                      (try? await dailySongs()) ?? []] {
+            for song in extra where seen.insert(song.id).inserted {
+                pool.append(song)
+            }
+            if pool.count >= 30 { break }
+        }
+        if pool.isEmpty { throw SourceError.noResource }
+        return pool
     }
     private func sceneSongs() async throws -> [AlohaPluginSong] {
         var title = "默认推荐"; var mode = "default"; var sceneId: AlohaJSONValue = .null
@@ -214,6 +228,56 @@ extension AlohaScriptPlatform {
         return songs.isEmpty ? AlohaPluginModels.songs(value, provider: provider) : songs
     }
 
+}
+
+/// Custom6 roaming queue shaping: drop short (<90s, unknown
+/// duration kept) and English songs (no CJK/kana/hangul in
+/// title+artists but Latin letters present), shuffle, and push
+/// recently queued songs to the back so repeated taps on the
+/// same roaming card (Migu) don't start on the same song.
+enum AlohaRoamQueue {
+    static func prepare(_ songs: [AlohaPluginSong]) -> [AlohaPluginSong] {
+        var seen = Set<String>()
+        let unique = songs.filter { seen.insert($0.provider + ":" + $0.id).inserted }
+        let longEnough = unique.filter { $0.duration <= 0 || $0.duration >= 90 }
+        let filtered = longEnough.filter { !isEnglish($0) }
+        let pool = !filtered.isEmpty ? filtered
+            : (!longEnough.isEmpty ? longEnough : unique)
+        let recent = recentIDs()
+        let shuffled = pool.shuffled()
+        let fresh = shuffled.filter { !recent.contains($0.provider + ":" + $0.id) }
+        let stale = shuffled.filter { recent.contains($0.provider + ":" + $0.id) }
+        let prepared = fresh + stale
+        record(prepared)
+        return prepared
+    }
+    private static func isEnglish(_ song: AlohaPluginSong) -> Bool {
+        var hasLatin = false
+        for scalar in (song.title + " " + song.artists).unicodeScalars {
+            switch scalar.value {
+            case 0x3400...0x9FFF, 0x3040...0x30FF, 0xAC00...0xD7AF:
+                return false
+            case 0x41...0x5A, 0x61...0x7A:
+                hasLatin = true
+            default:
+                break
+            }
+        }
+        return hasLatin
+    }
+    private static let recentKey = "customRoamRecentIDs"
+    private static func recentIDs() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: recentKey) ?? [])
+    }
+    private static func record(_ songs: [AlohaPluginSong]) {
+        let ids = songs.map { $0.provider + ":" + $0.id }
+        let old = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
+        UserDefaults.standard.set(Array((ids + old.filter { !ids.contains($0) }).prefix(120)),
+                                  forKey: recentKey)
+    }
+}
+
+extension AlohaScriptPlatform {
     /// `recommendedPlaylists(limit:)` (:277-279).
     func recommendedPlaylists(limit: Int) async throws -> [AlohaPluginPlaylist] {
         AlohaPluginModels.playlists(
@@ -1669,9 +1733,17 @@ extension AlohaPluginManager {
     /// include these.
     @MainActor
     var browsingPlatforms: [AlohaScriptPlatform] {
-        enabledPlatforms.filter {
+        // Custom6: card order follows the 来源与账号 login-list
+        // order (AlohaAggregateMode.cardOrder, source ids);
+        // platforms never moved keep installed order after.
+        let order = AlohaAggregateMode.shared.cardOrder
+        return enabledPlatforms.filter {
             AlohaAggregateMode.shared.isBrowsing($0.provider, signedIn: $0.isSignedIn, noAuth: $0.isNoAuth)
-        }
+        }.enumerated().sorted { a, b in
+            let ia = order.firstIndex(of: a.element.provider) ?? Int.max
+            let ib = order.firstIndex(of: b.element.provider) ?? Int.max
+            return ia == ib ? a.offset < b.offset : ia < ib
+        }.map(\.element)
     }
 }
 
@@ -2814,8 +2886,8 @@ struct AlohaRecommendView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 360)
                 } else {
-                    aggregateRoamBar
                     featuredRow
+                    aggregateRoamBar
                     ForEach(sections) { section in
                         sectionView(section)
                     }
@@ -2898,8 +2970,10 @@ struct AlohaRecommendView: View {
         let batches = await withTaskGroup(of: [AlohaPluginSong].self) { group in
             for platform in chosen {
                 group.addTask {
-                    if let songs = try? await platform.roamSongs(), !songs.isEmpty { return songs }
-                    return (try? await platform.dailySongs()) ?? []
+                    if let songs = try? await platform.roamSongs(), !songs.isEmpty {
+                        return AlohaRoamQueue.prepare(songs)
+                    }
+                    return AlohaRoamQueue.prepare((try? await platform.dailySongs()) ?? [])
                 }
             }
             var all: [[AlohaPluginSong]] = []
@@ -2917,6 +2991,34 @@ struct AlohaRecommendView: View {
             AlohaPluginToastCenter.shared.show(L.string("coda.mixUnsupported")); return
         }
         alohaPlayPluginSongs(mixed, at: 0, title: "聚合漫游", viewModel: viewModel)
+        refillRoam(title: "聚合漫游", platforms: chosen)
+    }
+
+    /// Custom6: roaming queues keep refilling instead of
+    /// looping the first batch. While this roaming queue is
+    /// still the playing one and fewer than 7 tracks remain,
+    /// fetch each platform again, shape (filter/shuffle/avoid
+    /// recent) and enqueue; enqueue dedupes already-queued.
+    private func refillRoam(title: String, platforms: [AlohaScriptPlatform]) {
+        let viewModel = viewModel
+        Task { @MainActor in
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard viewModel.player.playlist?.title == title,
+                      let queue = viewModel.player.queue else { return }
+                guard queue.tracks.count - queue.currentIndex <= 7 else { continue }
+                var fresh: [AlohaPluginSong] = []
+                for platform in platforms {
+                    if let songs = try? await platform.roamSongs(), !songs.isEmpty {
+                        fresh += AlohaRoamQueue.prepare(songs)
+                    }
+                }
+                guard viewModel.player.playlist?.title == title, !fresh.isEmpty
+                else { continue }
+                AlohaPluginSongRegistry.shared.remember(fresh)
+                viewModel.player.enqueue(tracks: fresh.map(\.playlistTrack))
+            }
+        }
     }
 
     // Featured row (AggregateHomeView.swift:74-113,
@@ -2938,13 +3040,21 @@ struct AlohaRecommendView: View {
             let platform = home.platform
             var mixes: [Feature] = []
             let dailyCover = home.daily.first?.coverURL
-            if !home.daily.isEmpty {
+            // Custom6: every signed-in platform gets its daily +
+            // roaming big cards even before daily loads / when
+            // the plugin declares no dailySongs (Qishui card was
+            // missing); tap loads on demand. Apple Music cards
+            // stay exactly as before (user: 不用改).
+            let customCards = platform.provider != "apple"
+                && (platform.isSignedIn || platform.isNoAuth)
+            if !home.daily.isEmpty || customCards {
                 mixes.append(Feature(
                     id: "daily:\(home.id)", platform: platform, coverURL: dailyCover,
                     headline: platform.dailyTitle, caption: L.string("coda.featured.dailyCaption"),
                     detail: Self.artists(in: home.daily), action: .daily, tracks: home.daily))
             }
-            if (platform.isSignedIn || platform.isNoAuth), platform.canRoam {
+            if (platform.isSignedIn || platform.isNoAuth),
+               platform.canRoam || customCards {
                 let mix = platform.descriptor.continuousMix ?? "personalFM"
                 let headline = switch mix {
                 case "guessYouLike": L.string("coda.featured.guessYouLike")
@@ -2957,7 +3067,7 @@ struct AlohaRecommendView: View {
                     headline: headline, caption: L.string("coda.featured.continuous"),
                     detail: L.string("coda.featured.continuousDetail"), action: .mix))
             }
-            var covers = home.radars.prefix(3).map { radar in
+            var covers = customCards ? [] : home.radars.prefix(3).map { radar in
                 Feature(id: "radar:\(radar.id)", platform: platform, coverURL: radar.playlist.coverURL,
                         headline: radar.playlist.title, caption: L.string("coda.featured.radarCaption"),
                         detail: radar.subtitle ?? L.string("coda.featured.radarDetail"),
@@ -2976,7 +3086,7 @@ struct AlohaRecommendView: View {
                 }
                 .filter { $0.data[AlohaPluginModels.dailyKey]?.bool != true }
                 .filter { seenPlaylists.insert($0.id).inserted }
-            covers += featured.filter { !known.contains($0.id) }.prefix(max(0, 4 - covers.count)).map { playlist in
+            covers += customCards ? [] : featured.filter { !known.contains($0.id) }.prefix(max(0, 4 - covers.count)).map { playlist in
                 Feature(id: "playlist:\(home.id):\(playlist.id)", platform: platform,
                         coverURL: playlist.coverURL, headline: playlist.title,
                         caption: L.string("coda.recommendedPlaylists"),
@@ -3051,6 +3161,11 @@ struct AlohaRecommendView: View {
     @ViewBuilder
     private func featureCard(_ feature: Feature) -> some View {
         switch feature.action {
+        case .daily where feature.tracks.isEmpty:
+            Button { Task { await playFeature(feature) } } label: {
+                featuredCardBody(feature)
+            }
+            .buttonStyle(.plain)
         case .daily:
             NavigationLink(value: AlohaBrowseRoute.songs(AlohaSongsPageRequest(
                 title: feature.headline, platform: feature.platform, songs: feature.tracks))) {
@@ -3157,9 +3272,14 @@ struct AlohaRecommendView: View {
         case .mix:
             await playMix(feature)
         case .daily:
-            if !feature.tracks.isEmpty {
-                alohaPlayPluginSongs(feature.tracks, at: 0, title: feature.headline,
+            let tracks = feature.tracks.isEmpty
+                ? ((try? await feature.platform.dailySongs()) ?? [])
+                : feature.tracks
+            if !tracks.isEmpty {
+                alohaPlayPluginSongs(tracks, at: 0, title: feature.headline,
                                      viewModel: viewModel)
+            } else {
+                AlohaPluginToastCenter.shared.show(L.string("coda.mixUnsupported"))
             }
         case .playlist(let playlist):
             if let result = try? await feature.platform.playlistDetail(playlist),
@@ -3173,9 +3293,10 @@ struct AlohaRecommendView: View {
     private func playMix(_ feature: Feature) async {
         let platform = feature.platform
         do {
-            let songs = try await platform.roamSongs()
+            let songs = AlohaRoamQueue.prepare(try await platform.roamSongs())
             guard !songs.isEmpty else { throw SourceError.noResource }
             alohaPlayPluginSongs(songs, at: 0, title: feature.headline, viewModel: viewModel)
+            refillRoam(title: feature.headline, platforms: [platform])
         } catch {
             AlohaPluginToastCenter.shared.show(error.localizedDescription)
         }
