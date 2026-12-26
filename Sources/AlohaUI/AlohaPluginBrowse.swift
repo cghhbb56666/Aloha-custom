@@ -649,6 +649,18 @@ struct AlohaPluginStreamProvider: MusicStreamProvider {
         if let raw = value["headers"]?.object {
             for (name, header) in raw { if let text = header.string { headers[name] = text } }
         }
+        // Qishui encrypted m4a (custom5): plugin returns
+        // encryption {scheme:'qishui', key: playAuth}; decrypt
+        // whole file to local m4a first, same stream/quality.
+        if value["encryption"]?["scheme"]?.string == "qishui",
+           let playAuth = value["encryption"]?["key"]?.string {
+            let local = try await AlohaQishuiAudio.localFile(
+                url: url, headers: headers, playAuth: playAuth)
+            return ResolvedSourceStream(
+                url: local, headers: [:],
+                claimedQuality: value["quality"]?.string ?? level,
+                upstream: await platform.descriptor.name)
+        }
         return ResolvedSourceStream(
             url: url, headers: headers,
             claimedQuality: value["quality"]?.string ?? level,
