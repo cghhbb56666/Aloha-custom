@@ -164,6 +164,15 @@ extension AlohaScriptPlatform {
         return try await recommendedSongs()
     }
 
+    /// Custom6: daily pool with fallbacks — Qishui may not
+    /// declare getDailySongs; recommended/roam still fill
+    /// its daily card instead of a dead tap.
+    func dailyPool() async -> [AlohaPluginSong] {
+        if let songs = try? await dailySongs(), !songs.isEmpty { return songs }
+        if let songs = try? await recommendedSongs(), !songs.isEmpty { return songs }
+        return (try? await roamSongs()) ?? []
+    }
+
     func personalFm() async throws -> [AlohaPluginSong] {
         AlohaPluginModels.songs(try await call("recommendations@1", "getPersonalFm"), provider: provider)
     }
@@ -2507,9 +2516,10 @@ final class AlohaRecommendModel: ObservableObject {
 
     private func loadDaily(_ index: Int) async {
         let platform = homes[index].platform
-        guard platform.isSignedIn, platform.descriptor.supports("dailySongs") else { return }
+        guard platform.isSignedIn || platform.isNoAuth else { return }
         do {
-            let songs = try await platform.dailySongs()
+            let songs = await platform.dailyPool()
+            guard !songs.isEmpty else { throw SourceError.noResource }
             guard homes.indices.contains(index) else { return }
             homes[index].daily = songs
             AlohaPluginSongRegistry.shared.remember(songs)
@@ -3045,7 +3055,7 @@ struct AlohaRecommendView: View {
             // the plugin declares no dailySongs (Qishui card was
             // missing); tap loads on demand. Apple Music cards
             // stay exactly as before (user: 不用改).
-            let customCards = platform.provider != "apple"
+            let customCards = !platform.provider.contains("apple")
                 && (platform.isSignedIn || platform.isNoAuth)
             if !home.daily.isEmpty || customCards {
                 mixes.append(Feature(
@@ -3102,9 +3112,10 @@ struct AlohaRecommendView: View {
             }
             return result
         }
-        return (0..<(groups.map(\.count).max() ?? 0)).flatMap { index in
-            groups.compactMap { $0.indices.contains(index) ? $0[index] : nil }
-        }
+        // Custom6: cards grouped per platform in login-list
+        // order (browsingPlatforms is cardOrder-sorted), so
+        // Qishui daily+roam lead when Qishui is first there.
+        return groups.flatMap { $0 }
     }
 
     private static func artists(in tracks: [AlohaPluginSong], limit: Int = 6) -> String {
@@ -3273,7 +3284,7 @@ struct AlohaRecommendView: View {
             await playMix(feature)
         case .daily:
             let tracks = feature.tracks.isEmpty
-                ? ((try? await feature.platform.dailySongs()) ?? [])
+                ? await feature.platform.dailyPool()
                 : feature.tracks
             if !tracks.isEmpty {
                 alohaPlayPluginSongs(tracks, at: 0, title: feature.headline,
