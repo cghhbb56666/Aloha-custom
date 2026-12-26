@@ -270,8 +270,7 @@ struct AlohaLoadingMark: View {
 
     var body: some View {
         if LoadingStyle.isClassic {
-            ProgressView().tint(color)
-                .frame(width: size, height: size)
+            Color.clear.frame(width: size, height: size) // custom: no loading spinner
         } else {
             BreathingDots(size: size, color: color)
         }

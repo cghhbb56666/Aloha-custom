@@ -1244,7 +1244,7 @@ struct NowPlayingOpening: View {
     /// sideways Glass/Studio, which show the standard layout
     /// there; Aloha's skins stay themselves sideways, so
     /// they keep the wait.)
-    private var needsWait: Bool { player.presentedStyle != .standard }
+    private var needsWait: Bool { false } // custom: no black wait page, open player directly
 
     var body: some View {
         ZStack {

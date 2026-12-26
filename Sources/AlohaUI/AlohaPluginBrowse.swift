@@ -168,6 +168,52 @@ extension AlohaScriptPlatform {
         AlohaPluginModels.songs(try await call("recommendations@1", "getPersonalFm"), provider: provider)
     }
 
+    /// Custom: roaming for every mix kind. QQ guessYouLike and
+    /// personalFM both ride getPersonalFm; Qishui scenes ride
+    /// coda.home getListeningScenes + getSceneFeed (as Coda);
+    /// anything else falls back to recommended/daily songs so
+    /// the card never just toasts unsupported.
+    var canRoam: Bool {
+        descriptor.continuousMix != nil
+            || has("recommendations@1", "getPersonalFm")
+            || has("coda.home@1", "getSceneFeed")
+    }
+    func roamSongs() async throws -> [AlohaPluginSong] {
+        if descriptor.continuousMix == "scenes" || has("coda.home@1", "getSceneFeed") {
+            if let songs = try? await sceneSongs(), !songs.isEmpty { return songs }
+        }
+        if has("recommendations@1", "getPersonalFm") {
+            let songs = try await personalFm()
+            if !songs.isEmpty { return songs }
+        }
+        let songs = try await recommendedSongs()
+        if !songs.isEmpty { return songs }
+        return try await dailySongs()
+    }
+    private func sceneSongs() async throws -> [AlohaPluginSong] {
+        var title = "默认推荐"; var mode = "default"; var sceneId: AlohaJSONValue = .null
+        if has("coda.home@1", "getListeningScenes"),
+           let scenes = try? await call("coda.home@1", "getListeningScenes") {
+            let items = AlohaPluginModels.items(scenes)
+            let pick = items.first { $0["title"]?.string == "默认推荐" } ?? items.first
+            if let pick {
+                title = pick["title"]?.string ?? title
+                mode = pick["mode"]?.string ?? mode
+                if let id = pick["sceneId"]?.int { sceneId = .number(Double(id)) }
+            }
+        }
+        let request: AlohaJSONValue = .object([
+            "kind": .string("scene"),
+            "scene": .object(["title": .string(title), "mode": .string(mode), "sceneId": sceneId]),
+            "state": .object(["startedAt": .number(Date().timeIntervalSince1970),
+                              "requestCount": .number(0), "cursor": .string(""), "hasMore": .bool(true)]),
+            "excluding": .array([]), "played": .array([]),
+        ])
+        let value = try await call("coda.home@1", "getSceneFeed", request)
+        let songs = AlohaPluginModels.songs(value["songs"], provider: provider)
+        return songs.isEmpty ? AlohaPluginModels.songs(value, provider: provider) : songs
+    }
+
     /// `recommendedPlaylists(limit:)` (:277-279).
     func recommendedPlaylists(limit: Int) async throws -> [AlohaPluginPlaylist] {
         AlohaPluginModels.playlists(
@@ -2722,6 +2768,9 @@ struct AlohaRecommendView: View {
     @ObservedObject private var manager = AlohaPluginManager.shared
     @ObservedObject private var aggregate = AlohaAggregateMode.shared
     @ObservedObject private var model = AlohaRecommendModel.shared
+    @State private var showAggregateSettings = false
+    @AppStorage("customAggregateRoamOff") private var aggregateOffRaw = ""
+    private var aggregateOff: Set<String> { Set(aggregateOffRaw.split(separator: ",").map(String.init)) }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// PhonePageLayout.contentInset (GlassTabBar.swift:30-38):
     /// phone idiom 20 even on Duo's regular-width outer
@@ -2753,6 +2802,7 @@ struct AlohaRecommendView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 360)
                 } else {
+                    aggregateRoamBar
                     featuredRow
                     ForEach(sections) { section in
                         sectionView(section)
@@ -2783,9 +2833,78 @@ struct AlohaRecommendView: View {
         .navigationBarTitleDisplayMode(.large)
         .alohaPlayerInset(player: viewModel.player)
         .refreshable { await model.load(platforms: platforms, force: true) }
+        .sheet(isPresented: $showAggregateSettings) { aggregateSettings }
         .task(id: platforms.map { $0.provider + ":" + ($0.isSignedIn ? "1" : "0") }.joined(separator: "|")) {
             await model.load(platforms: platforms)
         }
+    }
+
+
+    // Custom: aggregate roaming bar — tap plays, right button settings.
+    private var aggregateRoamBar: some View {
+        HStack(spacing: 12) {
+            Button { Task { await playAggregateRoam() } } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "shuffle.circle.fill").font(.system(size: 34))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("聚合漫游").font(.headline)
+                        Text("各平台漫游混着播，点开直放").font(.caption).opacity(0.8)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button { showAggregateSettings = true } label: {
+                Image(systemName: "slider.horizontal.3").font(.system(size: 20))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .background(accent.gradient, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(.horizontal, inset)
+    }
+    private var aggregateSettings: some View {
+        NavigationStack {
+            List(platforms, id: \.provider) { platform in
+                Toggle(platform.descriptor.name, isOn: Binding(
+                    get: { !aggregateOff.contains(platform.provider) },
+                    set: { on in
+                        var off = aggregateOff
+                        if on { off.remove(platform.provider) } else { off.insert(platform.provider) }
+                        aggregateOffRaw = off.sorted().joined(separator: ",")
+                    }))
+            }
+            .navigationTitle("聚合漫游")
+            .toolbar { Button("完成") { showAggregateSettings = false } }
+        }
+    }
+    private func playAggregateRoam() async {
+        let chosen = platforms.filter { ($0.isSignedIn || $0.isNoAuth) && !aggregateOff.contains($0.provider) }
+        let batches = await withTaskGroup(of: [AlohaPluginSong].self) { group in
+            for platform in chosen {
+                group.addTask {
+                    if let songs = try? await platform.roamSongs(), !songs.isEmpty { return songs }
+                    return (try? await platform.dailySongs()) ?? []
+                }
+            }
+            var all: [[AlohaPluginSong]] = []
+            for await batch in group where !batch.isEmpty { all.append(batch) }
+            return all
+        }
+        var mixed: [AlohaPluginSong] = []; var seen = Set<String>()
+        for index in 0..<(batches.map(\.count).max() ?? 0) {
+            for batch in batches where batch.indices.contains(index) {
+                let song = batch[index]
+                if seen.insert(song.provider + ":" + song.id).inserted { mixed.append(song) }
+            }
+        }
+        guard !mixed.isEmpty else {
+            AlohaPluginToastCenter.shared.show(L.string("coda.mixUnsupported")); return
+        }
+        alohaPlayPluginSongs(mixed, at: 0, title: "聚合漫游", viewModel: viewModel)
     }
 
     // Featured row (AggregateHomeView.swift:74-113,
@@ -2813,7 +2932,8 @@ struct AlohaRecommendView: View {
                     headline: platform.dailyTitle, caption: L.string("coda.featured.dailyCaption"),
                     detail: Self.artists(in: home.daily), action: .daily, tracks: home.daily))
             }
-            if platform.isSignedIn, let mix = platform.descriptor.continuousMix {
+            if (platform.isSignedIn || platform.isNoAuth), platform.canRoam {
+                let mix = platform.descriptor.continuousMix ?? "personalFM"
                 let headline = switch mix {
                 case "guessYouLike": L.string("coda.featured.guessYouLike")
                 case "scenes": L.string("coda.featured.scenes")
@@ -3040,13 +3160,8 @@ struct AlohaRecommendView: View {
 
     private func playMix(_ feature: Feature) async {
         let platform = feature.platform
-        guard platform.descriptor.continuousMix == "personalFM",
-              platform.has("recommendations@1", "getPersonalFm") else {
-            AlohaPluginToastCenter.shared.show(L.string("coda.mixUnsupported"))
-            return
-        }
         do {
-            let songs = try await platform.personalFm()
+            let songs = try await platform.roamSongs()
             guard !songs.isEmpty else { throw SourceError.noResource }
             alohaPlayPluginSongs(songs, at: 0, title: feature.headline, viewModel: viewModel)
         } catch {
