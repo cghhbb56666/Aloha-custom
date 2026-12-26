@@ -195,7 +195,10 @@ extension AlohaScriptPlatform {
         if primary.isEmpty, has("recommendations@1", "getPersonalFm") {
             primary = (try? await personalFm()) ?? []
         }
-        if primary.count >= 8 { return primary }
+        // Custom7: count after short/English filtering, so a
+        // batch that filters down to few/none still tops up
+        // instead of playing English or toasting.
+        if AlohaRoamQueue.filtered(primary).count >= 8 { return primary }
         // Custom6: some platforms' roaming returns one/few songs
         // in a fixed order (Migu: same song every tap). Top the
         // pool up from recommended/daily so shuffle + recent
@@ -240,18 +243,18 @@ extension AlohaScriptPlatform {
 }
 
 /// Custom6 roaming queue shaping: drop short (<90s, unknown
-/// duration kept) and English songs (no CJK/kana/hangul in
-/// title+artists but Latin letters present), shuffle, and push
+/// duration kept) and English songs, shuffle, and push
 /// recently queued songs to the back so repeated taps on the
 /// same roaming card (Migu) don't start on the same song.
+/// Custom7: English detection is title-led — a Chinese artist
+/// name or a short Chinese annotation no longer lets an
+/// English-titled song through (custom6 leak, user-reported),
+/// and there is no fallback that re-admits filtered songs
+/// when a whole batch is English/short (empty queue instead,
+/// refill/fetch-more handles it).
 enum AlohaRoamQueue {
     static func prepare(_ songs: [AlohaPluginSong]) -> [AlohaPluginSong] {
-        var seen = Set<String>()
-        let unique = songs.filter { seen.insert($0.provider + ":" + $0.id).inserted }
-        let longEnough = unique.filter { $0.duration <= 0 || $0.duration >= 90 }
-        let filtered = longEnough.filter { !isEnglish($0) }
-        let pool = !filtered.isEmpty ? filtered
-            : (!longEnough.isEmpty ? longEnough : unique)
+        let pool = filtered(songs)
         let recent = recentIDs()
         let shuffled = pool.shuffled()
         let fresh = shuffled.filter { !recent.contains($0.provider + ":" + $0.id) }
@@ -260,19 +263,42 @@ enum AlohaRoamQueue {
         record(prepared)
         return prepared
     }
+    /// Filter only, order preserved (daily-recommendation
+    /// cards: custom6 played them unfiltered — second leak).
+    static func filtered(_ songs: [AlohaPluginSong]) -> [AlohaPluginSong] {
+        var seen = Set<String>()
+        return songs.filter { seen.insert($0.provider + ":" + $0.id).inserted }
+            .filter { $0.duration <= 0 || $0.duration >= 90 }
+            .filter { !isEnglish($0) }
+    }
     private static func isEnglish(_ song: AlohaPluginSong) -> Bool {
-        var hasLatin = false
-        for scalar in (song.title + " " + song.artists).unicodeScalars {
-            switch scalar.value {
-            case 0x3400...0x9FFF, 0x3040...0x30FF, 0xAC00...0xD7AF:
-                return false
-            case 0x41...0x5A, 0x61...0x7A:
-                hasLatin = true
-            default:
-                break
+        func counts(_ text: String) -> (latin: Int, cjk: Int) {
+            var latin = 0, cjk = 0
+            for scalar in text.unicodeScalars {
+                switch scalar.value {
+                case 0x3400...0x9FFF, 0x3040...0x30FF, 0xAC00...0xD7AF:
+                    cjk += 1
+                case 0x41...0x5A, 0x61...0x7A:
+                    latin += 1
+                default:
+                    break
+                }
             }
+            return (latin, cjk)
         }
-        return hasLatin
+        let title = counts(song.title)
+        // Latin-led title: English even with a Chinese artist
+        // name or short annotation like （中文版）.
+        if title.latin > 0, title.cjk == 0 { return true }
+        if title.latin >= 8, title.latin > title.cjk * 3 { return true }
+        // CJK-led title is kept whatever the artist name is
+        // （晴天 / Jay Chou). Only a title with no letters at
+        // all falls back to the artist name.
+        if title.latin == 0, title.cjk == 0 {
+            let artists = counts(song.artists)
+            return artists.latin > 0 && artists.cjk == 0
+        }
+        return false
     }
     private static let recentKey = "customRoamRecentIDs"
     private static func recentIDs() -> Set<String> {
@@ -3283,9 +3309,14 @@ struct AlohaRecommendView: View {
         case .mix:
             await playMix(feature)
         case .daily:
-            let tracks = feature.tracks.isEmpty
+            let raw = feature.tracks.isEmpty
                 ? await feature.platform.dailyPool()
                 : feature.tracks
+            // Custom7: daily cards filter short/English too
+            // (custom6 leak). Apple Music cards stay untouched
+            // per user instruction.
+            let tracks = feature.platform.provider.contains("apple")
+                ? raw : AlohaRoamQueue.filtered(raw)
             if !tracks.isEmpty {
                 alohaPlayPluginSongs(tracks, at: 0, title: feature.headline,
                                      viewModel: viewModel)
