@@ -632,7 +632,7 @@ enum AlohaQishuiAudioError: LocalizedError {
 enum AlohaQishuiAudio {
     static func localFile(url: URL, headers: [String: String], playAuth: String) async throws -> URL {
         let key = try key(from: playAuth)
-        let digest = SHA256.hash(data: Data((url.absoluteString + "|" + playAuth).utf8))
+        let digest = CryptoKit.SHA256.hash(data: Data((url.absoluteString + "|" + playAuth).utf8))
             .map { String(format: "%02x", $0) }.joined()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Aloha-Qishui-Audio", isDirectory: true)
         let dest = dir.appendingPathComponent(digest + ".m4a")
