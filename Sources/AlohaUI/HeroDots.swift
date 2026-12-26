@@ -253,7 +253,7 @@ enum LoadingStyle: String, CaseIterable, Identifiable {
     }
     /// Classic as chosen, or as forced where the dot shaders cannot run (`DotShaders`, #5551): every place
     /// the dots went already asks this, so the whole app falls back together. The stored choice is untouched.
-    static var isClassic: Bool { !DotShaders.supported || UserDefaults.standard.string(forKey: key) == classic.rawValue }
+    static var isClassic: Bool { true } // custom: dot loading animation removed
 }
 
 /// Aloha's loading mark everywhere (Jack 2026-12-14

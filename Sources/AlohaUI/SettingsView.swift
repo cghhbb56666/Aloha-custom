@@ -1197,13 +1197,6 @@ struct SettingsView: View {
                                   title: L.string("settings.controlsStyle.title"))
             }
             .accessibilityIdentifier("settings.controlsStyle")
-            AlohaPreservedSettingsLink(id: "loading-animation") {
-                AlohaLoadingAnimationView(settingsStore: settingsStore)
-            } label: {
-                SettingsFormLabel(symbol: "circle.dotted", tint: .indigo,
-                                  title: L.string("settings.loadingAnimation.title"))
-            }
-            .accessibilityIdentifier("settings.loadingAnimation")
         } footer: {
             Text(L.string("settings.controlsStyle.note"))
         }
