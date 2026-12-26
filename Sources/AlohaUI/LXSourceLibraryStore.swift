@@ -455,6 +455,14 @@ final class LXSourceLibraryStore: ObservableObject {
         for entry in catalog {
             let raw = entry.url
             if origins.contains(raw) {
+                // Already installed (the "skipped 25" case):
+                // make sure catalog-default sources are on,
+                // so re-running actually turns them usable.
+                if entry.enabledByDefault,
+                   let existingSource = existing.first(where: { $0.origin == raw }),
+                   !existingSource.enabled {
+                    await setEnabled(existingSource, enabled: true)
+                }
                 result.skipped += 1
                 continue
             }

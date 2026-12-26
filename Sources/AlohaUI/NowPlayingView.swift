@@ -1279,6 +1279,15 @@ struct NowPlayingOpening: View {
         }
         .onAppear {
             if phaseStore.phase == .fading { startFade() }
+            // Custom build safety net: never sit on the wait
+            // screen — force the player open after 1.5s even
+            // if the landing callback never arrives.
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                if phaseStore.phase != .open {
+                    withAnimation(.easeOut(duration: 0.25)) { phaseStore.phase = .open }
+                }
+            }
         }
         .onDisappear { phaseStore.fadeTask?.cancel() }
         .onAppear {
@@ -1307,18 +1316,14 @@ private struct NowPlayingWait: View {
     private var light: Bool { player.presentedStyle == .studio && StudioAppearance.resolved(settings: settings) == .light }
 
     var body: some View {
+        // Custom build: no full-screen black dot field while
+        // switching/opening (user screenshot 2026-12-26: the
+        // whole screen went black with dots). Theme ground
+        // plus a small spinner only.
         ZStack {
-            ground.ignoresSafeArea()
-            if LoadingStyle.isClassic {
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(light ? .black : .white)
-            } else if light {
-                // The dots are white; on Studio's light ground they are drawn dark.
-                BreathingField(pattern: .current).colorInvert().opacity(0.6).ignoresSafeArea()
-            } else {
-                BreathingField(pattern: .current).ignoresSafeArea()
-            }
+            ThemeBackdrop(settings: settings).ignoresSafeArea()
+            ProgressView()
+                .controlSize(.large)
         }
         .preferredColorScheme(player.presentedStyle == .studio
             ? StudioAppearance.resolved(settings: settings)

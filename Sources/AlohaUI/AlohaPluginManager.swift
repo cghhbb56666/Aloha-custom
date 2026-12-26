@@ -138,8 +138,9 @@ struct AlohaPluginIndex: Codable, Identifiable, Hashable, Sendable {
 }
 
 /// Installs, enables and runs plugins, and registers what they serve.
-/// Aloha ships no plugin and no plugin source: indexes exist only
-/// where the user added the address.
+/// Custom build: the 锅小洋 Coda plugin index (the same default
+/// source as the user's Zmusic) is seeded once so platform plugins
+/// can be installed without pasting an address; removing it sticks.
 /// (Coda `PluginManager`, `PluginManager.swift:100-836`.)
 @MainActor
 final class AlohaPluginManager: ObservableObject {
@@ -254,6 +255,9 @@ final class AlohaPluginManager: ObservableObject {
     /// adding it after the cleanup sticks.
     private static let legacySeededIndexURL = "https://cdn.jsdelivr.net/gh/iSkyJIE/AppData@main/AlohaMusic/index.json"
     private static let legacySeedCleanupKey = "aloha.plugins.legacySeededIndexCleanupDone"
+    /// Custom build default plugin index, seeded once (see type note).
+    private static let defaultIndexURL = "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
+    private static let defaultIndexSeedKey = "aloha.plugins.customDefaultIndexSeeded"
     private static let registryFile = "registry.json"
     private static let startingKey = "aloha.plugins.startingPlugin"
 
@@ -306,7 +310,7 @@ final class AlohaPluginManager: ObservableObject {
             // offers) in the background on every launch,
             // unless Manage › Auto Update Sources is off
             // (manual checks on the plugin page still run).
-            if AlohaSourceAutoUpdate.isOn {
+            if AlohaSourceAutoUpdate.isOn || indexes.contains(where: { $0.entries.isEmpty }) {
                 Task { @MainActor in
                     await refreshIndexes()
                     await checkUpdateURLs()
@@ -325,6 +329,20 @@ final class AlohaPluginManager: ObservableObject {
             indexes = registry.indexes
         }
         cleanupLegacySeededIndexIfNeeded()
+        seedCustomDefaultIndexIfNeeded()
+    }
+
+    /// Seeds the default plugin index once; entries fill in on the
+    /// launch refresh. The done flag keeps a later removal removed.
+    private func seedCustomDefaultIndexIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.defaultIndexSeedKey) else { return }
+        defaults.set(true, forKey: Self.defaultIndexSeedKey)
+        guard !indexes.contains(where: { $0.url == Self.defaultIndexURL }) else { return }
+        indexes.append(AlohaPluginIndex(url: Self.defaultIndexURL,
+                                        name: "锅小洋的coda插件源",
+                                        entries: [], fetchedAt: nil))
+        save()
     }
 
     /// Removes the formerly seeded index once. It was inserted by
