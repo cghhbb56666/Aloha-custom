@@ -167,10 +167,22 @@ extension AlohaScriptPlatform {
     /// Custom6: daily pool with fallbacks — Qishui may not
     /// declare getDailySongs; recommended/roam still fill
     /// its daily card instead of a dead tap.
+    /// Custom8: a thin daily answer (Qishui: 6 songs,
+    /// 2026-12-27) no longer ends the pool — top up from
+    /// recommended/roam (deduped) until ~30, counting after
+    /// short/English filtering so the played queue is full.
     func dailyPool() async -> [AlohaPluginSong] {
-        if let songs = try? await dailySongs(), !songs.isEmpty { return songs }
-        if let songs = try? await recommendedSongs(), !songs.isEmpty { return songs }
-        return (try? await roamSongs()) ?? []
+        var pool = (try? await dailySongs()) ?? []
+        if AlohaRoamQueue.filtered(pool).count >= 20 { return pool }
+        var seen = Set(pool.map(\.id))
+        for extra in [(try? await recommendedSongs()) ?? [],
+                      (try? await roamSongs()) ?? []] {
+            for song in extra where seen.insert(song.id).inserted {
+                pool.append(song)
+            }
+            if AlohaRoamQueue.filtered(pool).count >= 30 { break }
+        }
+        return pool
     }
 
     func personalFm() async throws -> [AlohaPluginSong] {
@@ -723,47 +735,70 @@ struct AlohaPluginStreamProvider: MusicStreamProvider {
         // collapsing them to "lossless" played 无损
         // under a 母带 badge (Jack 2026-12-21).
         let level = quality == .high ? "exhigh" : quality.rawValue
-        let value = try await platform.call(
-            "playback.audio@1", "getAudioSource", AlohaPluginModels.json(song), .string(level))
-        // HLS rendition extra first, same order as the saved
-        // public-playlist path (`AlohaYouTubePlugin.media`):
-        // the YouTube plugin's primary url is the progressive
-        // m4a for Coda, and Aloha plays the `hlsAudioUrl`
-        // extra for instant start (plugin resolveMediaFresh).
-        // Taking only the progressive url here left every
-        // 推荐/探索歌单+专辑 song on the slow direct file --
-        // and under the resolver's detailed prober, whose
-        // mp4 sniff is codec-unknown and needs the decoder
-        // inspector inside 3 s (MusicProber.probeStream) --
-        // while saved public playlists played (Jack
-        // 2026-12-14). A playlist address probes as unknown
-        // completeness and plays.
-        let address = value["hlsAudioUrl"]?.string ?? value["url"]?.string
-        guard let address,
-              let url = URL(string: address) ?? AlohaPluginURL.url(address) else {
-            throw AlohaPluginError.host(
-                "no-url", "插件未返回播放地址（\(platform.provider)）")
-        }
-        var headers: [String: String] = [:]
-        if let raw = value["headers"]?.object {
-            for (name, header) in raw { if let text = header.string { headers[name] = text } }
-        }
-        // Qishui encrypted m4a (custom5): plugin returns
-        // encryption {scheme:'qishui', key: playAuth}; decrypt
-        // whole file to local m4a first, same stream/quality.
-        if value["encryption"]?["scheme"]?.string == "qishui",
-           let playAuth = value["encryption"]?["key"]?.string {
-            let local = try await AlohaQishuiAudio.localFile(
-                url: url, headers: headers, playAuth: playAuth)
+        // Custom8: Qishui 推荐/每日 songs answered
+        // noResource at the asked tier (最高=jymaster,
+        // 2026-12-27) instead of serving their own cap.
+        // Retry down the plugin's own qualityOptions
+        // (highest first), then lossless/exhigh — never
+        // standard/128k (no quality lowering).
+        func attempt(_ level: String) async throws -> ResolvedSourceStream {
+            let value = try await platform.call(
+                "playback.audio@1", "getAudioSource", AlohaPluginModels.json(song), .string(level))
+            // HLS rendition extra first (see AlohaYouTubePlugin.media).
+            let address = value["hlsAudioUrl"]?.string ?? value["url"]?.string
+            guard let address,
+                  let url = URL(string: address) ?? AlohaPluginURL.url(address) else {
+                throw AlohaPluginError.host(
+                    "no-url", "插件未返回播放地址（\(platform.provider)）")
+            }
+            var headers: [String: String] = [:]
+            if let raw = value["headers"]?.object {
+                for (name, header) in raw { if let text = header.string { headers[name] = text } }
+            }
+            // Qishui encrypted m4a (custom5): decrypt whole
+            // file to local m4a first, same stream/quality.
+            // A qishui scheme with an empty key is a failed
+            // attempt, not a plain stream (prober would
+            // reject the encrypted bytes as noResource).
+            if value["encryption"]?["scheme"]?.string == "qishui" {
+                guard let playAuth = value["encryption"]?["key"]?.string,
+                      !playAuth.isEmpty else {
+                    throw AlohaPluginError.host("no-key", "汽水未返回解密信息")
+                }
+                let local = try await AlohaQishuiAudio.localFile(
+                    url: url, headers: headers, playAuth: playAuth)
+                return ResolvedSourceStream(
+                    url: local, headers: [:],
+                    claimedQuality: value["quality"]?.string ?? level,
+                    upstream: await platform.descriptor.name)
+            }
             return ResolvedSourceStream(
-                url: local, headers: [:],
+                url: url, headers: headers,
                 claimedQuality: value["quality"]?.string ?? level,
                 upstream: await platform.descriptor.name)
         }
-        return ResolvedSourceStream(
-            url: url, headers: headers,
-            claimedQuality: value["quality"]?.string ?? level,
-            upstream: await platform.descriptor.name)
+        do {
+            return try await attempt(level)
+        } catch {
+            let rank = ["jymaster": 6, "sky": 5, "hires": 5,
+                        "lossless": 4, "exhigh": 3]
+            guard rank[level] != nil else { throw error }
+            var ladder: [String] = []
+            let options = await platform.qualityOptionLevels(song: song)
+                .map(\.quality)
+                .filter { (rank[$0] ?? 0) >= 3 && $0 != level }
+                .sorted { (rank[$0] ?? 0) > (rank[$1] ?? 0) }
+            for tier in options + ["lossless", "exhigh"]
+            where tier != level && !ladder.contains(tier) {
+                ladder.append(tier)
+            }
+            var lastError: Error = error
+            for tier in ladder {
+                do { return try await attempt(tier) }
+                catch { lastError = error }
+            }
+            throw lastError
+        }
     }
 }
 
