@@ -302,4 +302,33 @@ final class ProberTests: XCTestCase {
         XCTAssertEqual(MusicProber.totalLength(response(url: url, status: 200, headers: ["Content-Length": "200"])), 200)
         XCTAssertNil(MusicProber.totalLength(response(url: url, status: 206)))
     }
+
+    func testProbeStreamLocalFile() async throws {
+        // Custom9: decrypted Qishui audio is a local file; the
+        // probe must read it from disk, not demand an HTTP
+        // response (that vetoed every Qishui song).
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prober-local-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("song.mp3")
+        var bytes = Data([0xFF, 0xFB, 0x90, 0x00])
+        bytes.append(Data(repeating: 0, count: 128_000 / 8 * 269))
+        try bytes.write(to: file)
+        let probe = try await MusicProber.probeStream(
+            ResolvedSourceStream(url: file, upstream: "qishui"), expected: 269)
+        XCTAssertEqual(probe.format.codec, .mp3)
+        XCTAssertEqual(probe.byteLength, bytes.count)
+        XCTAssertEqual(probe.completeness, .complete)
+        // A missing local file is no-audio, not a network error.
+        do {
+            _ = try await MusicProber.probeStream(
+                ResolvedSourceStream(
+                    url: dir.appendingPathComponent("gone.m4a"), upstream: "qishui"),
+                expected: 269)
+            XCTFail("missing local file must throw")
+        } catch let error as SourceError {
+            XCTAssertEqual(error, .noResource)
+        }
+    }
 }

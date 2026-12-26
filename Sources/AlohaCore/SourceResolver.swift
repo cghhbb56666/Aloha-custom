@@ -1352,7 +1352,14 @@ public actor SourceResolver {
             // over visitorData rounds; on a slow network the
             // flat 8 s cap cut it off and title matching won
             // (Jack 2026-12-20). It gets the selection budget.
-            let cap = candidate.provider == "plugin:youtube" ? timeout : min(8, timeout)
+            // Custom9: Qishui resolve downloads and decrypts
+            // the whole encrypted file before answering
+            // (custom5), plus the custom8 tier ladder — the
+            // flat 8 s cap cut it off mid-download. It gets
+            // the selection budget, like YouTube.
+            let cap = candidate.provider == "plugin:youtube"
+                || candidate.provider == "plugin:qishui"
+                ? timeout : min(8, timeout)
             var stream = try await MusicTimeout.withTimeout(cap) {
                 try await provider.resolve(candidate.songID, platform: candidate.platform, track: track, quality: quality, key: key)
             }

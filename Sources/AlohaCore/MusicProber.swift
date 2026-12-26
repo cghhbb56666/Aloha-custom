@@ -123,6 +123,17 @@ public enum MusicProber {
     ) async -> SourceError? {
         // Playlists are text by design — nothing to sniff.
         if url.pathExtension.lowercased() == "m3u8" { return nil }
+        // Custom9: local file (decrypted Qishui m4a) — sniff
+        // the head from disk, no HTTP response exists.
+        if url.isFileURL {
+            guard let handle = try? FileHandle(forReadingFrom: url) else {
+                return .noResource
+            }
+            defer { try? handle.close() }
+            let head = (try? handle.read(upToCount: probeBytes)) ?? Data()
+            guard head.count >= 4 else { return .noResource }
+            return sniff([UInt8](head)) == nil ? .noResource : nil
+        }
         var request = URLRequest(url: url, timeoutInterval: probeTimeout)
         request.setValue("bytes=0-\(probeBytes - 1)", forHTTPHeaderField: "Range")
         for (name, value) in headers {
@@ -223,34 +234,56 @@ public enum MusicProber {
                 completeness: .unknown, evidence: [.header])
         }
         let start = Date()
-        var request = URLRequest(url: stream.url, timeoutInterval: probeTimeout)
-        request.setValue("bytes=0-\(probeByteLimit - 1)", forHTTPHeaderField: "Range")
-        for (name, value) in stream.headers {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await MusicTimeout.withTimeout(probeTimeout) {
-                try await session.fetchData(for: request)
+        let data: Data
+        let total: Int?
+        if stream.url.isFileURL {
+            // Custom9: a local file stream (Qishui decrypted
+            // to a temp m4a, custom5) has no HTTP response —
+            // demanding one vetoed every decrypted Qishui
+            // song as no-audio (2026-12-27). Read the head
+            // from disk; the file size is the total length.
+            guard let handle = try? FileHandle(forReadingFrom: stream.url) else {
+                throw SourceError.noResource
             }
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                throw SourceError.cancelled
+            defer { try? handle.close() }
+            data = (try? handle.read(upToCount: probeByteLimit)) ?? Data()
+            let size = (try? FileManager.default.attributesOfItem(
+                atPath: stream.url.path)[.size] as? NSNumber)?.intValue
+            guard !data.isEmpty, let size, size > 0 else {
+                throw SourceError.noResource
             }
-            if (error as? URLError)?.code == .timedOut {
-                throw SourceError.timeout
+            total = size
+        } else {
+            var request = URLRequest(url: stream.url, timeoutInterval: probeTimeout)
+            request.setValue("bytes=0-\(probeByteLimit - 1)", forHTTPHeaderField: "Range")
+            for (name, value) in stream.headers {
+                request.setValue(value, forHTTPHeaderField: name)
             }
-            throw SourceError.network(error.localizedDescription)
-        }
-        guard let http = response as? HTTPURLResponse else {
-            throw SourceError.invalidResponse("audio: no HTTP response")
-        }
-        switch http.statusCode {
-        case 200, 206: break
-        case 429: throw SourceError.rateLimited(until: retryAfter(http))
-        default:
-            throw SourceError.invalidResponse(
-                "HTTP \(http.statusCode) · \(stream.url.host ?? "")")
+            let response: URLResponse
+            do {
+                (data, response) = try await MusicTimeout.withTimeout(probeTimeout) {
+                    try await session.fetchData(for: request)
+                }
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw SourceError.cancelled
+                }
+                if (error as? URLError)?.code == .timedOut {
+                    throw SourceError.timeout
+                }
+                throw SourceError.network(error.localizedDescription)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw SourceError.invalidResponse("audio: no HTTP response")
+            }
+            switch http.statusCode {
+            case 200, 206: break
+            case 429: throw SourceError.rateLimited(until: retryAfter(http))
+            default:
+                throw SourceError.invalidResponse(
+                    "HTTP \(http.statusCode) · \(stream.url.host ?? "")")
+            }
+            total = Self.totalLength(http)
         }
         // A playlist served under a signed address with no
         // `.m3u8` in it: the body is playlist text, not audio.
@@ -259,7 +292,6 @@ public enum MusicProber {
                 format: MusicAudioFormat(codec: .unknown), duration: nil,
                 completeness: .unknown, evidence: [.header])
         }
-        let total = Self.totalLength(http)
         var result = Self.sniff(data, totalLength: total)
         let settled = result.map { $0.format.codec != .unknown && $0.duration != nil } ?? false
         if !settled, let inspector {
