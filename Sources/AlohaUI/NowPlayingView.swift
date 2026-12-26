@@ -232,9 +232,9 @@ private struct DuoCameraFill<Content: View>: View {
     /// array means no active occlusion (inner camera
     /// hidden), which fills fully in landscape.
     private func occlusionFrames(proxy: GeometryProxy) -> [CGRect]? {
-        if #available(iOS 27.1, *) {
-            return proxy.reservedRegions(kind: .occlusion).map(\.frame)
-        }
+        // Custom build: built with an older Xcode/SDK that has no
+        // GeometryProxy.reservedRegions (iOS 27.1). Returning nil
+        // takes the existing pre-27.1 orientation path above.
         return nil
     }
 }
