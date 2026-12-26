@@ -171,16 +171,28 @@ extension AlohaScriptPlatform {
     /// 2026-12-27) no longer ends the pool — top up from
     /// recommended/roam (deduped) until ~30, counting after
     /// short/English filtering so the played queue is full.
+    /// Custom10: user asked for a full 30-song daily
+    /// (2026-12-27) — custom8 stopped at 20 and fetched
+    /// each top-up source only once, so a thin/overlapping
+    /// answer stayed thin. Now the target is 30 filtered
+    /// songs and recommended/roam are re-asked for up to
+    /// 4 rounds (scene/FM feeds hand out a fresh batch per
+    /// call), stopping early when a round adds nothing new.
     func dailyPool() async -> [AlohaPluginSong] {
         var pool = (try? await dailySongs()) ?? []
-        if AlohaRoamQueue.filtered(pool).count >= 20 { return pool }
         var seen = Set(pool.map(\.id))
-        for extra in [(try? await recommendedSongs()) ?? [],
-                      (try? await roamSongs()) ?? []] {
-            for song in extra where seen.insert(song.id).inserted {
-                pool.append(song)
-            }
+        for _ in 0..<4 {
             if AlohaRoamQueue.filtered(pool).count >= 30 { break }
+            var added = 0
+            for extra in [(try? await recommendedSongs()) ?? [],
+                          (try? await roamSongs()) ?? []] {
+                for song in extra where seen.insert(song.id).inserted {
+                    pool.append(song)
+                    added += 1
+                }
+                if AlohaRoamQueue.filtered(pool).count >= 30 { break }
+            }
+            if added == 0 { break }
         }
         return pool
     }
