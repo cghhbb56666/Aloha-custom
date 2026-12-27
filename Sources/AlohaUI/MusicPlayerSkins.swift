@@ -600,6 +600,7 @@ struct GlassSkinView: View {
                     .offset(x: 5, y: -8)
             }
             Text(player.currentTrack?.title ?? "")
+                    .contentTransition(.identity)
                 .font(.system(size: compact ? 22 : 26, weight: .bold))
                 .lineLimit(roomy ? 2 : 1)
                 .minimumScaleFactor(0.7)
@@ -1199,6 +1200,7 @@ struct StudioSkinView: View {
             .accessibilityLabel(L.string("player.close"))
             VStack(alignment: .leading, spacing: 2) {
                 Text(player.currentTrack?.title ?? "")
+                    .contentTransition(.identity)
                     .font(.system(size: 16, weight: .semibold))
                     .lineLimit(1)
                 Text(studioSubtitle)
@@ -2695,6 +2697,7 @@ struct TurntableSkinView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(player.currentTrack?.title ?? "")
+                    .contentTransition(.identity)
                         .font(.system(size: 21, weight: .bold))
                         .lineLimit(1)
                     Text(turntableByline)
@@ -2743,6 +2746,7 @@ struct TurntableSkinView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(player.currentTrack?.title ?? "")
+                    .contentTransition(.identity)
                     .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
                 Text(turntableByline)

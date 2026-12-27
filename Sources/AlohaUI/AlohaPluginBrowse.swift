@@ -181,6 +181,36 @@ extension AlohaScriptPlatform {
     func dailyPool() async -> [AlohaPluginSong] {
         var pool = (try? await dailySongs()) ?? []
         var seen = Set(pool.map(\.id))
+        // Custom11: Qishui daily stopped at 24 (2026-12-27)
+        // because every top-up re-asked the scene feed from
+        // scratch (requestCount 0, cursor "", excluding [])
+        // and got the same batch back. Continue the feed
+        // the Coda way instead: excluding the ids already
+        // in the pool, carrying requestCount/cursor from
+        // each answer, until 30 filtered songs or the feed
+        // hands back nothing new.
+        if has("coda.home@1", "getSceneFeed") {
+            var requestCount = 0
+            var cursor = ""
+            let startedAt = Date().timeIntervalSince1970
+            for round in 0..<8 {
+                if AlohaRoamQueue.filtered(pool).count >= 30 { break }
+                guard let page = try? await sceneFeed(
+                    excluding: seen, requestCount: requestCount,
+                    cursor: cursor, startedAt: startedAt) else { break }
+                requestCount = page.requestCount
+                cursor = page.cursor
+                var added = 0
+                for song in page.songs where seen.insert(song.id).inserted {
+                    pool.append(song)
+                    added += 1
+                }
+                AlohaDiagnostics.shared.record(
+                    "dailyPool \(provider) scene round \(round): +\(added) pool=\(pool.count) filtered=\(AlohaRoamQueue.filtered(pool).count) requestCount=\(requestCount) hasMore=\(page.hasMore)",
+                    level: "info", tag: "daily")
+                if added == 0 || !page.hasMore { break }
+            }
+        }
         for _ in 0..<4 {
             if AlohaRoamQueue.filtered(pool).count >= 30 { break }
             var added = 0
@@ -194,6 +224,9 @@ extension AlohaScriptPlatform {
             }
             if added == 0 { break }
         }
+        AlohaDiagnostics.shared.record(
+            "dailyPool \(provider) done: pool=\(pool.count) filtered=\(AlohaRoamQueue.filtered(pool).count)",
+            level: "info", tag: "daily")
         return pool
     }
 
@@ -241,6 +274,19 @@ extension AlohaScriptPlatform {
         return pool
     }
     private func sceneSongs() async throws -> [AlohaPluginSong] {
+        try await sceneFeed(excluding: [], requestCount: 0, cursor: "",
+                            startedAt: Date().timeIntervalSince1970).songs
+    }
+
+    /// One scene-feed page with continuation state (Coda
+    /// continueQishuiFeed): excluding ids already held,
+    /// requestCount/cursor carried from the last answer —
+    /// re-asking from scratch returns the same batch
+    /// (custom11, Qishui daily stuck at 24).
+    private func sceneFeed(excluding: Set<String>, requestCount: Int,
+                           cursor: String, startedAt: TimeInterval)
+        async throws -> (songs: [AlohaPluginSong], requestCount: Int,
+                         cursor: String, hasMore: Bool) {
         var title = "默认推荐"; var mode = "default"; var sceneId: AlohaJSONValue = .null
         if has("coda.home@1", "getListeningScenes"),
            let scenes = try? await call("coda.home@1", "getListeningScenes") {
@@ -255,13 +301,19 @@ extension AlohaScriptPlatform {
         let request: AlohaJSONValue = .object([
             "kind": .string("scene"),
             "scene": .object(["title": .string(title), "mode": .string(mode), "sceneId": sceneId]),
-            "state": .object(["startedAt": .number(Date().timeIntervalSince1970),
-                              "requestCount": .number(0), "cursor": .string(""), "hasMore": .bool(true)]),
-            "excluding": .array([]), "played": .array([]),
+            "state": .object(["startedAt": .number(startedAt),
+                              "requestCount": .number(Double(requestCount)),
+                              "cursor": .string(cursor), "hasMore": .bool(true)]),
+            "excluding": .array(excluding.sorted().map(AlohaJSONValue.string)),
+            "played": .array([]),
         ])
         let value = try await call("coda.home@1", "getSceneFeed", request)
         let songs = AlohaPluginModels.songs(value["songs"], provider: provider)
-        return songs.isEmpty ? AlohaPluginModels.songs(value, provider: provider) : songs
+        let state = value["state"]
+        return (songs.isEmpty ? AlohaPluginModels.songs(value, provider: provider) : songs,
+                state?["requestCount"]?.int ?? requestCount + 1,
+                state?["cursor"]?.string ?? cursor,
+                state?["hasMore"]?.bool ?? true)
     }
 
 }
@@ -754,12 +806,30 @@ struct AlohaPluginStreamProvider: MusicStreamProvider {
         // (highest first), then lossless/exhigh — never
         // standard/128k (no quality lowering).
         func attempt(_ level: String) async throws -> ResolvedSourceStream {
-            let value = try await platform.call(
-                "playback.audio@1", "getAudioSource", AlohaPluginModels.json(song), .string(level))
+            // Custom11 diagnostics: some Qishui songs still
+            // answer no-audio while others play (2026-12-27);
+            // log every tier attempt's outcome (no URL/query,
+            // no key) so 设置›诊断记录 shows which step —
+            // getAudioSource, empty key, decrypt, probe —
+            // actually fails, instead of another blind guess.
+            func log(_ message: String, _ levelName: String = "info") {
+                AlohaDiagnostics.shared.record(
+                    "stream \(platform.provider) id=\(song.id) 《\(song.title)》 tier=\(level) \(message)",
+                    level: levelName, tag: "stream")
+            }
+            let value: AlohaJSONValue
+            do {
+                value = try await platform.call(
+                    "playback.audio@1", "getAudioSource", AlohaPluginModels.json(song), .string(level))
+            } catch {
+                log("getAudioSource failed: \(error.localizedDescription)", "error")
+                throw error
+            }
             // HLS rendition extra first (see AlohaYouTubePlugin.media).
             let address = value["hlsAudioUrl"]?.string ?? value["url"]?.string
             guard let address,
                   let url = URL(string: address) ?? AlohaPluginURL.url(address) else {
+                log("no url in answer quality=\(value["quality"]?.string ?? "-") encryption=\(value["encryption"]?["scheme"]?.string ?? "none")", "error")
                 throw AlohaPluginError.host(
                     "no-url", "插件未返回播放地址（\(platform.provider)）")
             }
@@ -775,15 +845,26 @@ struct AlohaPluginStreamProvider: MusicStreamProvider {
             if value["encryption"]?["scheme"]?.string == "qishui" {
                 guard let playAuth = value["encryption"]?["key"]?.string,
                       !playAuth.isEmpty else {
+                    log("qishui encryption with empty key host=\(url.host ?? "-")", "error")
                     throw AlohaPluginError.host("no-key", "汽水未返回解密信息")
                 }
-                let local = try await AlohaQishuiAudio.localFile(
-                    url: url, headers: headers, playAuth: playAuth)
+                let local: URL
+                do {
+                    local = try await AlohaQishuiAudio.localFile(
+                        url: url, headers: headers, playAuth: playAuth)
+                } catch {
+                    log("qishui download/decrypt failed host=\(url.host ?? "-"): \(error.localizedDescription)", "error")
+                    throw error
+                }
+                let bytes = (try? FileManager.default.attributesOfItem(
+                    atPath: local.path)[.size] as? NSNumber)?.intValue ?? -1
+                log("qishui decrypted ok bytes=\(bytes) quality=\(value["quality"]?.string ?? "-")")
                 return ResolvedSourceStream(
                     url: local, headers: [:],
                     claimedQuality: value["quality"]?.string ?? level,
                     upstream: await platform.descriptor.name)
             }
+            log("plain stream ok host=\(url.host ?? "-") quality=\(value["quality"]?.string ?? "-") encryption=\(value["encryption"]?["scheme"]?.string ?? "none")")
             return ResolvedSourceStream(
                 url: url, headers: headers,
                 claimedQuality: value["quality"]?.string ?? level,

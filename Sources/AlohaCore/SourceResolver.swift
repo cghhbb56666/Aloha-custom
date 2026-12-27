@@ -1388,8 +1388,15 @@ public actor SourceResolver {
                 }
             }
             await cache.put(cacheKey, .init(stream: stream, probe: probe))
+            // Custom11 diagnostics: probe verdict per route,
+            // so a no-audio song's 设置›诊断记录 shows whether
+            // the stream arrived and what the probe made of it.
+            MusicDiagnostics.shared.record(.info, "stream",
+                "probe ok provider=\(candidate.provider) platform=\(candidate.platform.rawValue) id=\(candidate.songID) 《\(track?.title ?? "-")》 quality=\(quality.rawValue) claim=\(stream.claimedQuality ?? "-") codec=\(probe.format.codec) lossless=\(probe.format.isLossless) completeness=\(probe.completeness) probeDuration=\(probe.duration.map { String(Int($0)) } ?? "-") trackDuration=\(track?.durationSeconds.map { String(Int($0)) } ?? "-") local=\(stream.url.isFileURL)")
             return (candidate, .success((stream, probe)), Date().timeIntervalSince(start))
         } catch let error as SourceError {
+            MusicDiagnostics.shared.record(.error, "stream",
+                "attempt failed provider=\(candidate.provider) platform=\(candidate.platform.rawValue) id=\(candidate.songID) 《\(track?.title ?? "-")》 quality=\(quality.rawValue) error=\(error) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(start)))s")
             if error.countsAgainstChannel {
                 try? await health?.recordFailure(healthKey, error: error)
             }
@@ -1406,6 +1413,10 @@ public actor SourceResolver {
             else { failure = .network(error.localizedDescription) }
             if failure.countsAgainstChannel {
                 try? await health?.recordFailure(healthKey, error: failure)
+            }
+            if failure != .cancelled {
+                MusicDiagnostics.shared.record(.error, "stream",
+                    "attempt failed provider=\(candidate.provider) platform=\(candidate.platform.rawValue) id=\(candidate.songID) 《\(track?.title ?? "-")》 quality=\(quality.rawValue) error=\(failure) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(start)))s")
             }
             return (candidate, .failure(failure), Date().timeIntervalSince(start))
         }

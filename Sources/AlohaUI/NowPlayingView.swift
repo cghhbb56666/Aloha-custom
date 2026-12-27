@@ -874,10 +874,12 @@ struct NowPlayingView: View {
                 Text(player.currentTrack?.title ?? "")
                     .font(.title3.weight(.semibold))
                     .lineLimit(1)
+                    .contentTransition(.identity)
                 Text(player.currentTrack?.displayArtist ?? L.string("player.unknownArtist"))
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .contentTransition(.identity)
                 // What the channel is sending (Yingxia 1.8.52,
                 // `MusicNowPlayingScreen.swift:278-291`, #6644):
                 // the other looks print the codec and rate
@@ -891,6 +893,9 @@ struct NowPlayingView: View {
                         .padding(.top, 2)
                 }
             }
+            // Custom11: no old/new title overlap on track change.
+            .id(player.currentTrack?.videoId ?? "none")
+            .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity, alignment: .leading)
             Button {
                 player.toggleLikeCurrentTrack()
