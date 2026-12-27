@@ -874,12 +874,10 @@ struct NowPlayingView: View {
                 Text(player.currentTrack?.title ?? "")
                     .font(.title3.weight(.semibold))
                     .lineLimit(1)
-                    .contentTransition(.identity)
                 Text(player.currentTrack?.displayArtist ?? L.string("player.unknownArtist"))
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .contentTransition(.identity)
                 // What the channel is sending (Yingxia 1.8.52,
                 // `MusicNowPlayingScreen.swift:278-291`, #6644):
                 // the other looks print the codec and rate
@@ -893,9 +891,6 @@ struct NowPlayingView: View {
                         .padding(.top, 2)
                 }
             }
-            // Custom11: no old/new title overlap on track change.
-            .id(player.currentTrack?.videoId ?? "none")
-            .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity, alignment: .leading)
             Button {
                 player.toggleLikeCurrentTrack()
@@ -1249,7 +1244,7 @@ struct NowPlayingOpening: View {
     /// sideways Glass/Studio, which show the standard layout
     /// there; Aloha's skins stay themselves sideways, so
     /// they keep the wait.)
-    private var needsWait: Bool { false } // custom: no black wait page, open player directly
+    private var needsWait: Bool { false } // custom: no loading wait page, open player directly
 
     var body: some View {
         ZStack {
@@ -1284,9 +1279,9 @@ struct NowPlayingOpening: View {
         }
         .onAppear {
             if phaseStore.phase == .fading { startFade() }
-            // Custom build safety net: never sit on the wait
-            // screen — force the player open after 1.5s even
-            // if the landing callback never arrives.
+            // Custom: never sit on a wait screen — force the
+            // player open after 1.5s even if the landing
+            // callback never arrives.
             Task {
                 try? await Task.sleep(for: .seconds(1.5))
                 if phaseStore.phase != .open {
@@ -1321,15 +1316,9 @@ private struct NowPlayingWait: View {
     private var light: Bool { player.presentedStyle == .studio && StudioAppearance.resolved(settings: settings) == .light }
 
     var body: some View {
-        // Custom build: no full-screen black dot field while
-        // switching/opening (user screenshot 2026-12-26: the
-        // whole screen went black with dots). Theme ground
-        // plus a small spinner only.
-        ZStack {
-            ThemeBackdrop(settings: settings).ignoresSafeArea()
-            ProgressView()
-                .controlSize(.large)
-        }
+        // Custom: loading animation removed — theme ground
+        // only, no dot field, no spinner, no black page.
+        ThemeBackdrop(settings: settings).ignoresSafeArea()
         .preferredColorScheme(player.presentedStyle == .studio
             ? StudioAppearance.resolved(settings: settings)
             : .dark)

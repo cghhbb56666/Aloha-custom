@@ -1333,20 +1333,12 @@ struct CodaPlayerSkinView: View {
                     .font(titleFont)
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    // Custom11: old/new title+artist overlapped
-                    // on track change (2026-12-27 screenshot) —
-                    // an ancestor animation crossfaded the text.
-                    // Identity content transition + no animation
-                    // on the metadata block: swap instantly.
-                    .contentTransition(.identity)
                 // No track, no artist row (Coda metadata,
                 // NowPlayingView.swift:1505-1513).
                 if let track = player.currentTrack {
                     artistLinks(track, font: subtitleFont)
                 }
             }
-            .id(player.currentTrack.map { AlohaSongCommentsStore.key(for: $0) } ?? "none")
-            .transaction { $0.animation = nil }
             // Actions reserve (88 + 2*8) only while a track is
             // present (portraitMetadataActionsWidth,
             // NowPlayingView.swift:680-682); no track, the
