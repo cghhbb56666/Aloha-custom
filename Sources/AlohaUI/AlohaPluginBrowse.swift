@@ -172,7 +172,7 @@ extension AlohaScriptPlatform {
     /// only): Qishui 汽水推荐 rides coda.home
     /// getListeningScenes + getSceneFeed (as Coda). Official
     /// Aloha only toasts unsupported for scenes.
-    var isQishui: Bool { provider.contains("qishui") }
+    nonisolated var isQishui: Bool { provider.contains("qishui") }
     func qishuiSceneSongs() async throws -> [AlohaPluginSong] {
         var title = "默认推荐"; var mode = "default"
         var sceneId: AlohaJSONValue = .null
